@@ -3,16 +3,23 @@ import { pipeline } from "node:stream";
 import { decodeUtf8 } from "../../shared/decode-utf8";
 
 export interface CsvRow {
+  type: "row";
   line: number;
   record: Record<string, string>;
   error?: string;
+}
+
+export interface CsvHeader {
+  type: "header";
+  columns: string[];
+  originalColumns: string[];
 }
 
 type ParsedRecord = { record: string[]; info: InfoRecord };
 
 export async function* parseCsv(
   source: AsyncIterable<Uint8Array>,
-): AsyncGenerator<CsvRow> {
+): AsyncGenerator<CsvHeader | CsvRow> {
   const parser = parse({
     info: true,
     relax_column_count: true,
@@ -26,12 +33,22 @@ export async function* parseCsv(
 
   for await (const { record, info } of parser as AsyncIterable<ParsedRecord>) {
     if (header === undefined) {
-      header = record;
+      // Records are keyed by these normalized names so they match the preset
+      // columns, both in the header check and in schema validation
+      const columns = record.map((str) => str.trim().toLowerCase());
+      header = columns;
+
+      yield {
+        type: "header",
+        originalColumns: record,
+        columns,
+      };
       continue;
     }
 
     if (record.length !== header.length) {
       yield {
+        type: "row",
         line: info.lines,
         record: {},
         error: `Expected ${header.length} columns, found ${record.length}`,
@@ -43,6 +60,6 @@ export async function* parseCsv(
     for (const [i, name] of header.entries()) {
       row[name] = record[i] ?? "";
     }
-    yield { line: info.lines, record: row };
+    yield { type: "row", line: info.lines, record: row };
   }
 }

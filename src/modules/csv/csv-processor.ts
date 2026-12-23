@@ -3,6 +3,8 @@ import type { Processor } from "../../shared/processor";
 import type { CsvResult, Preset, InvalidRow } from "./types";
 import { parseCsv } from "./parse-csv";
 import { validateRow } from "./validate-row";
+import { checkHeader } from "./check-header";
+import { InvalidCsvHeaderError } from "../../shared/errors";
 
 // Caps the sample size only; invalidRows keeps counting past it
 const INVALID_SAMPLE_LIMIT = 50;
@@ -31,7 +33,28 @@ export class CsvProcessor<TRow> implements Processor<CsvResult> {
       }
     }
 
+    let headerSeen = false;
+
     for await (const row of parseCsv(input)) {
+      if (row.type === "header") {
+        const { duplicated, missing } = checkHeader(
+          row.columns,
+          this.preset.columns,
+        );
+        headerSeen = true;
+        if (duplicated.length > 0 || missing.length > 0) {
+          const details = {
+            missing,
+            duplicated,
+            expected: [...this.preset.columns],
+            received: row.originalColumns,
+          };
+          throw new InvalidCsvHeaderError(this.preset.name, details);
+        }
+
+        continue;
+      }
+
       // Malformed rows come with an empty record, so schema validation
       // would report misleading reasons; the parser message is the only one
       if (row.error !== undefined) {
@@ -48,6 +71,15 @@ export class CsvProcessor<TRow> implements Processor<CsvResult> {
 
       validRows++;
       analyzer.add(result.data);
+    }
+
+    if (!headerSeen) {
+      throw new InvalidCsvHeaderError(this.preset.name, {
+        missing: [...this.preset.columns],
+        duplicated: [],
+        expected: [...this.preset.columns],
+        received: [],
+      });
     }
 
     return {

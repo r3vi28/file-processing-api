@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import { z } from "zod";
+import { InvalidCsvHeaderError } from "../../../shared/errors";
 import { CsvProcessor } from "../csv-processor";
 import { toNumber } from "../transformers";
 import type { Analyzer, CsvResult, Metric, Preset } from "../types";
@@ -341,6 +342,120 @@ describe("CsvProcessor", () => {
         invalidSample: [],
       });
       expect(metric(large, "Average age")).toMatchObject({ value: 50 });
+    });
+  });
+
+  describe("header", () => {
+    const noHeader = {
+      missing: ["name", "age"],
+      duplicated: [],
+      expected: ["name", "age"],
+      received: [],
+    };
+
+    it("rejects a file without a preset column, naming it", async () => {
+      const failure = processText("name\nAna\nLuis\n");
+
+      await expect(failure).rejects.toBeInstanceOf(InvalidCsvHeaderError);
+      await expect(failure).rejects.toMatchObject({
+        message: 'Invalid header for preset "people". Missing columns: age.',
+        details: {
+          missing: ["age"],
+          duplicated: [],
+          expected: ["name", "age"],
+          received: ["name"],
+        },
+      });
+    });
+
+    it("rejects a repeated preset column, even when it differs only in case", async () => {
+      await expect(
+        processText("Name,name,age\nAna,Eva,30\n"),
+      ).rejects.toMatchObject({
+        code: "INVALID_CSV_HEADER",
+        message:
+          'Invalid header for preset "people". Duplicated columns: name.',
+        details: {
+          missing: [],
+          duplicated: ["name"],
+          expected: ["name", "age"],
+          received: ["Name", "name", "age"],
+        },
+      });
+    });
+
+    it("rejects before any row reaches the analyzer", async () => {
+      const add = jest.fn();
+      const preset: Preset<Person> = {
+        ...personPreset,
+        createAnalyzer: () => ({ add, finish: () => [] }),
+      };
+      // every row would be valid: "age" is repeated, and the last copy wins
+      const rows = Array.from({ length: 100 }, () => "Ana,30,40");
+
+      await expect(
+        new CsvProcessor(preset).process(
+          source(["name,age,age", ...rows].join("\n")),
+        ),
+      ).rejects.toBeInstanceOf(InvalidCsvHeaderError);
+      expect(add).not.toHaveBeenCalled();
+    });
+
+    it("rejects a file separated by semicolons, showing the column it received", async () => {
+      await expect(processText("name;age\nAna;30\n")).rejects.toMatchObject({
+        details: {
+          missing: ["name", "age"],
+          duplicated: [],
+          expected: ["name", "age"],
+          received: ["name;age"],
+        },
+      });
+    });
+
+    it.each([
+      ["an empty file", ""],
+      ["a file with only blank lines", "\n\n\n"],
+      ["a file with only blank CRLF lines", "\r\n\r\n"],
+      ["a file with only a BOM", "\uFEFF"],
+    ])("rejects %s as a file with no header row", async (_, text) => {
+      const failure = processText(text);
+
+      await expect(failure).rejects.toBeInstanceOf(InvalidCsvHeaderError);
+      await expect(failure).rejects.toMatchObject({
+        message:
+          'The file has no header row. Preset "people" expects the columns: name, age.',
+        details: noHeader,
+      });
+    });
+
+    it("accepts column names with other case and surrounding spaces", async () => {
+      const result = await processText(" Name , AGE \nAna,30\n");
+
+      expect(result).toMatchObject({ totalRows: 1, validRows: 1 });
+    });
+
+    it("accepts the preset columns in another order", async () => {
+      const result = await processText("age,name\n30,Ana\n");
+
+      expect(result).toMatchObject({ totalRows: 1, validRows: 1 });
+      expect(metric(result, "Average age")).toMatchObject({ value: 30 });
+    });
+
+    it("ignores extra columns, including __proto__", async () => {
+      const result = await processText(
+        "name,age,__proto__,notes\nAna,30,x,y\n",
+      );
+
+      expect(result).toMatchObject({ totalRows: 1, validRows: 1 });
+    });
+
+    it("treats a row without the value of an extra column as malformed", async () => {
+      const result = await processText("name,age,notes\nAna,30\n");
+
+      expect(result).toMatchObject({ validRows: 0, invalidRows: 1 });
+      expect(result.invalidSample).toEqual([
+        { line: 2, reasons: ["Expected 3 columns, found 2"] },
+      ]);
     });
   });
 });

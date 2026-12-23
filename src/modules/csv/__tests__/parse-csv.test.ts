@@ -2,7 +2,7 @@ import { createReadStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { parseCsv, type CsvRow } from "../parse-csv";
+import { parseCsv, type CsvHeader, type CsvRow } from "../parse-csv";
 
 function text(...chunks: string[]): Readable {
   return Readable.from(chunks.map((chunk) => Buffer.from(chunk)));
@@ -12,27 +12,41 @@ function bytes(...chunks: number[][]): Readable {
   return Readable.from(chunks.map((chunk) => Buffer.from(chunk)));
 }
 
-async function collect(source: AsyncIterable<Uint8Array>): Promise<CsvRow[]> {
-  const rows: CsvRow[] = [];
-  for await (const row of parseCsv(source)) {
-    rows.push(row);
+async function collectAll(
+  source: AsyncIterable<Uint8Array>,
+): Promise<Array<CsvHeader | CsvRow>> {
+  const items: Array<CsvHeader | CsvRow> = [];
+  for await (const item of parseCsv(source)) {
+    items.push(item);
   }
-  return rows;
+  return items;
+}
+
+// only the rows, for the tests that are not about the header
+async function collect(source: AsyncIterable<Uint8Array>): Promise<CsvRow[]> {
+  const items = await collectAll(source);
+  return items.filter((item): item is CsvRow => item.type === "row");
 }
 
 describe("parseCsv", () => {
   it("yields nothing for an empty source", async () => {
-    expect(await collect(text())).toEqual([]);
+    expect(await collectAll(text())).toEqual([]);
   });
 
-  it("yields nothing when there is only a header", async () => {
-    expect(await collect(text("name,age\n"))).toEqual([]);
+  it("yields only the header when there are no rows", async () => {
+    expect(await collectAll(text("name,age\n"))).toEqual([
+      {
+        type: "header",
+        columns: ["name", "age"],
+        originalColumns: ["name", "age"],
+      },
+    ]);
   });
 
   it("yields each row keyed by the header, with its line number", async () => {
     expect(await collect(text("name,age\nAna,30\nLuis,25\n"))).toEqual([
-      { line: 2, record: { name: "Ana", age: "30" } },
-      { line: 3, record: { name: "Luis", age: "25" } },
+      { type: "row", line: 2, record: { name: "Ana", age: "30" } },
+      { type: "row", line: 3, record: { name: "Luis", age: "25" } },
     ]);
   });
 
@@ -44,13 +58,13 @@ describe("parseCsv", () => {
 
   it("reads a last row without a trailing line break", async () => {
     expect(await collect(text("name\nAna"))).toEqual([
-      { line: 2, record: { name: "Ana" } },
+      { type: "row", line: 2, record: { name: "Ana" } },
     ]);
   });
 
   it("handles CRLF line endings", async () => {
     expect(await collect(text("name,age\r\nAna,30\r\n"))).toEqual([
-      { line: 2, record: { name: "Ana", age: "30" } },
+      { type: "row", line: 2, record: { name: "Ana", age: "30" } },
     ]);
   });
 
@@ -63,8 +77,8 @@ describe("parseCsv", () => {
   it("keeps line numbers right after a quoted line break", async () => {
     expect(await collect(text('name,age\n"Ana\nMaria",30\nLuis,25\n'))).toEqual(
       [
-        { line: 3, record: { name: "Ana\nMaria", age: "30" } },
-        { line: 4, record: { name: "Luis", age: "25" } },
+        { type: "row", line: 3, record: { name: "Ana\nMaria", age: "30" } },
+        { type: "row", line: 4, record: { name: "Luis", age: "25" } },
       ],
     );
   });
@@ -101,7 +115,9 @@ describe("parseCsv", () => {
   it("reads rows that arrive one character per chunk", async () => {
     const rows = await collect(text(..."name,age\nAna,30\n"));
 
-    expect(rows).toEqual([{ line: 2, record: { name: "Ana", age: "30" } }]);
+    expect(rows).toEqual([
+      { type: "row", line: 2, record: { name: "Ana", age: "30" } },
+    ]);
   });
 
   it("yields a row before the source has finished", async () => {
@@ -123,9 +139,11 @@ describe("parseCsv", () => {
     }
 
     const names: Array<string | undefined> = [];
-    for await (const row of parseCsv(source())) {
-      names.push(row.record.name);
-      releaseSource();
+    for await (const item of parseCsv(source())) {
+      if (item.type === "row") {
+        names.push(item.record.name);
+        releaseSource();
+      }
     }
 
     expect(names).toEqual(["Ana", longName]);
@@ -162,9 +180,11 @@ describe("parseCsv", () => {
   it("closes the source when the consumer stops early", async () => {
     const source = text("name\nAna\nLuis\n");
 
-    for await (const row of parseCsv(source)) {
-      expect(row.record.name).toBe("Ana");
-      break;
+    for await (const item of parseCsv(source)) {
+      if (item.type === "row") {
+        expect(item.record.name).toBe("Ana");
+        break;
+      }
     }
 
     expect(source.destroyed).toBe(true);
@@ -188,7 +208,11 @@ describe("parseCsv malformed rows", () => {
     });
     // a malformed row carries no values, so nobody validates half a row
     expect(rows[0]?.record).toEqual({});
-    expect(rows[1]).toEqual({ line: 3, record: { name: "Luis", age: "25" } });
+    expect(rows[1]).toEqual({
+      type: "row",
+      line: 3,
+      record: { name: "Luis", age: "25" },
+    });
   });
 
   it("marks a row with too few columns and keeps going", async () => {
@@ -199,7 +223,11 @@ describe("parseCsv malformed rows", () => {
       line: 2,
       error: "Expected 2 columns, found 1",
     });
-    expect(rows[1]).toEqual({ line: 3, record: { name: "Luis", age: "25" } });
+    expect(rows[1]).toEqual({
+      type: "row",
+      line: 3,
+      record: { name: "Luis", age: "25" },
+    });
   });
 
   it("keeps going after several malformed rows", async () => {
@@ -216,7 +244,7 @@ describe("parseCsv malformed rows", () => {
 
   it("accepts an empty value: it is a column, not a missing one", async () => {
     expect(await collect(text("name,age\nAna,\n"))).toEqual([
-      { line: 2, record: { name: "Ana", age: "" } },
+      { type: "row", line: 2, record: { name: "Ana", age: "" } },
     ]);
   });
 
@@ -224,8 +252,8 @@ describe("parseCsv malformed rows", () => {
     const rows = await collect(text("name,age\nAna,30\n\nLuis,25\n\n\n"));
 
     expect(rows).toEqual([
-      { line: 2, record: { name: "Ana", age: "30" } },
-      { line: 4, record: { name: "Luis", age: "25" } },
+      { type: "row", line: 2, record: { name: "Ana", age: "30" } },
+      { type: "row", line: 4, record: { name: "Luis", age: "25" } },
     ]);
   });
 
@@ -248,18 +276,94 @@ describe("parseCsv malformed rows", () => {
   it("keeps a quote inside an unquoted value as a literal character", async () => {
     const [row] = await collect(text('name,age\nAn"a,30\n'));
 
-    expect(row).toEqual({ line: 2, record: { name: 'An"a', age: "30" } });
+    expect(row).toEqual({
+      type: "row",
+      line: 2,
+      record: { name: 'An"a', age: "30" },
+    });
   });
 
   it("keeps text after a closing quote as part of the value", async () => {
     const [row] = await collect(text('name,age\n"Ana"x,30\n'));
 
-    expect(row).toEqual({ line: 2, record: { name: '"Ana"x', age: "30" } });
+    expect(row).toEqual({
+      type: "row",
+      line: 2,
+      record: { name: '"Ana"x', age: "30" },
+    });
   });
 
   it("rejects when a quote is never closed, because the rest of the file cannot be split into rows", async () => {
     await expect(
       collect(text('name,age\nLuis,25\n"Ana,30\nEva,40\n')),
     ).rejects.toMatchObject({ code: "CSV_QUOTE_NOT_CLOSED" });
+  });
+});
+
+describe("parseCsv header", () => {
+  it("yields the header first and only once", async () => {
+    const items = await collectAll(text("name,age\nAna,30\nLuis,25\n"));
+
+    expect(items.map((item) => item.type)).toEqual(["header", "row", "row"]);
+    expect(items[0]).toEqual({
+      type: "header",
+      columns: ["name", "age"],
+      originalColumns: ["name", "age"],
+    });
+  });
+
+  it("normalizes column names and keeps the original ones", async () => {
+    const [header] = await collectAll(text(" Name ,AGE\nAna,30\n"));
+
+    expect(header).toEqual({
+      type: "header",
+      columns: ["name", "age"],
+      originalColumns: [" Name ", "AGE"],
+    });
+  });
+
+  it("keys the records by the normalized names", async () => {
+    expect(await collect(text(" Name ,AGE\nAna,30\n"))).toEqual([
+      { type: "row", line: 2, record: { name: "Ana", age: "30" } },
+    ]);
+  });
+
+  it("keeps the spaces inside a column name", async () => {
+    const [header] = await collectAll(text("First Name\nAna\n"));
+
+    expect(header).toMatchObject({
+      columns: ["first name"],
+      originalColumns: ["First Name"],
+    });
+  });
+
+  it("does not keep the BOM in the original names", async () => {
+    // BOM + "Name\n1\n"
+    const [header] = await collectAll(
+      bytes([0xef, 0xbb, 0xbf, 0x4e, 0x61, 0x6d, 0x65, 0x0a, 0x31, 0x0a]),
+    );
+
+    expect(header).toMatchObject({
+      columns: ["name"],
+      originalColumns: ["Name"],
+    });
+  });
+
+  it("does not add a __proto__ column to the record", async () => {
+    const [row] = await collect(text("name,__proto__\nAna,x\n"));
+
+    expect(Object.keys(row?.record ?? {})).toEqual(["name"]);
+    expect(Object.getPrototypeOf(row?.record)).toBe(Object.prototype);
+  });
+
+  it.each([
+    ["LF", "\n\n\n"],
+    ["CRLF", "\r\n\r\n"],
+  ])("yields nothing for a file with only blank %s lines", async (_, input) => {
+    expect(await collectAll(text(input))).toEqual([]);
+  });
+
+  it("yields nothing for a file with only a BOM", async () => {
+    expect(await collectAll(bytes([0xef, 0xbb, 0xbf]))).toEqual([]);
   });
 });
